@@ -1,6 +1,6 @@
 # DealerOS CRM v0.2
 
-The dashboard, HTTP commands and Streamable HTTP MCP server share one command registry and database. Connect with Authorization: Bearer <DEALEROS_API_KEY>. The application fails closed without a separate random 32+ character key. Do not reuse a dealership or database password. Set it privately in Railway. The browser keeps the key only in memory. MCP clients must support authenticated HTTP requests; clients that require OAuth need an additional OAuth integration.
+The dashboard, HTTP commands and Streamable HTTP MCP server share one command registry and database. Connect with Authorization: Bearer <DEALEROS_API_KEY>. The application fails closed without a separate random 32+ character key. Do not reuse a dealership or database password. Set it privately in Railway. The browser keeps the key only in memory. For remote MCP OAuth, set `AUTH0_ISSUER` to the tenant issuer (including its trailing slash), `AUTH0_AUDIENCE` to the exact HTTPS `/mcp` URL and `AUTH0_ALLOWED_SUBJECTS` to the space-separated, approved Auth0 user IDs. Configure `dealeros:read` and `dealeros:write` in Auth0 and grant only the required scopes to the approved OAuth client. Without any approved subjects, every OAuth token is rejected. HTTP commands continue to use the application key.
 
 Dashboard: / ; command discovery: GET /v1/commands ; execute: POST /v1/commands/{name} with JSON arguments ; MCP: /mcp with structured tool inputs.
 

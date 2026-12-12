@@ -6,13 +6,14 @@ import logging
 import os
 from typing import Any
 import asyncpg
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import ValidationError
 from main import make_app, IntegrationError, summarize
+from mcp_oauth import METADATA_PATH, oauth_config, scope_for
 from crm import COMMANDS, SCHEMA, CommandError, startup_test, db_command, Empty, LeadList, LeadId, LeadCreate, LeadUpdate, TaskList, TaskId, TaskCreate, TaskUpdate, TaskSetStatus, AuditQuery, CallQuery
 
 log=logging.getLogger("dealeros")
@@ -54,13 +55,33 @@ async def execute(name: str, args: dict):
 
 # Every MCP function calls exactly the same dispatcher used by the dashboard.
 def register(name, model, write, description):
-    async def tool(input: model):
+    scope = scope_for(write)
+
+    async def tool(input: model, ctx: Context):
+        request = ctx.request_context.request
+        if not getattr(request.state, "dealeros_api_key", False):
+            oauth = oauth_config()
+            scopes = getattr(request.state, "dealeros_scopes", None)
+            if oauth is None or scopes is None or scope not in scopes:
+                challenge = {}
+                if oauth is not None:
+                    value = f'{oauth.challenge}, scope="{scope}"'
+                    if scopes is not None:
+                        value += ', error="insufficient_scope"'
+                    challenge["mcp/www_authenticate"] = [value]
+                return CallToolResult(
+                    isError=True,
+                    content=[TextContent(type="text", text="DealerOS authorization required.")],
+                    _meta=challenge,
+                )
         try:
             return await execute(name,input.model_dump(exclude_unset=True,mode="json"))
         except (CommandError,IntegrationError) as exc:
             raise ValueError(exc.code) from None
     tool.__name__=name
-    mcp.add_tool(tool,name=name,description=description,
+    oauth = oauth_config()
+    metadata = {"securitySchemes": [{"type": "oauth2", "scopes": [scope]}]} if oauth else None
+    mcp.add_tool(tool,name=name,description=description,meta=metadata,
         annotations=ToolAnnotations(readOnlyHint=not write,destructiveHint=False,
             idempotentHint=not write,openWorldHint=name in ("check_callbox","call_summary")))
 
@@ -101,18 +122,47 @@ app.router.lifespan_context=lifespan
 @app.middleware("http")
 async def auth_and_headers(request: Request, call_next):
     path=request.url.path
-    if path.startswith("/v1/") or path=="/mcp" or path.startswith("/mcp/"):
-        key=os.getenv("DEALEROS_API_KEY","")
-        if len(key)<32:
-            return JSONResponse({"error":"application_key_not_configured"},status_code=503,headers={"Cache-Control":"no-store"})
-        if not hmac.compare_digest(request.headers.get("authorization","").encode(),("Bearer "+key).encode()):
-            return JSONResponse({"error":"unauthorized"},status_code=401,headers={"WWW-Authenticate":"Bearer","Cache-Control":"no-store"})
+    is_mcp = path == "/mcp" or path.startswith("/mcp/")
+    if path.startswith("/v1/") or is_mcp:
+        key = os.getenv("DEALEROS_API_KEY", "")
+        authorization = request.headers.get("authorization", "")
+        has_key = len(key) >= 32 and hmac.compare_digest(
+            authorization.encode(), ("Bearer " + key).encode()
+        )
+        if has_key:
+            request.state.dealeros_api_key = True
+        else:
+            oauth = oauth_config() if is_mcp else None
+            if oauth is None and len(key) < 32:
+                return JSONResponse({"error": "application_key_not_configured"}, status_code=503,
+                                    headers={"Cache-Control": "no-store"})
+            scopes = None
+            if oauth is not None:
+                scheme, _, token = authorization.partition(" ")
+                scopes = await oauth.authenticate(token) if scheme.lower() == "bearer" and token else None
+                request.state.dealeros_scopes = scopes
+            # OAuth clients can discover tool schemas using POST. Each call is gated in its handler.
+            if oauth is None or (scopes is None and (request.method != "POST" or authorization)):
+                challenge = oauth.challenge if oauth else "Bearer"
+                if oauth is not None and authorization:
+                    challenge += ', error="invalid_token"'
+                return JSONResponse({"error": "unauthorized"}, status_code=401,
+                                    headers={"WWW-Authenticate": challenge, "Cache-Control": "no-store"})
     response=await call_next(request)
     response.headers["Cache-Control"]="no-store"
     response.headers["X-Content-Type-Options"]="nosniff"
     response.headers["X-Frame-Options"]="DENY"
     response.headers["Referrer-Policy"]="no-referrer"
     return response
+
+@app.get(METADATA_PATH)
+@app.get(METADATA_PATH + "/mcp")
+async def oauth_resource_metadata():
+    oauth = oauth_config()
+    if oauth is None:
+        raise HTTPException(status_code=404)
+    return oauth.metadata
+
 
 @app.exception_handler(CommandError)
 async def command_error(request,exc):
