@@ -1,27 +1,11 @@
-# Focus-CRM-MCP
+# DealerOS v0.1.0
 
-Standalone MCP-style service for an authorized Reynolds FOCUS CRM integration.
+Generic FastAPI integration for an authorized Call Box account. This branch is an independent deployment source and contains no customer data or credentials.
 
-## Capabilities
-- Daily Work Plan listing and completion
-- Complete tasks with `do_not_send=true` by default
-- Customer records and notes
-- SMS and email actions
-- One-day follow-up scheduling by default
-- Appointment creation
-- Call outcome logging
-- Automatic one-time reauthentication on 401/403
+Configure CALLBOX_BASE_URL, CALLBOX_USERNAME, CALLBOX_PASSWORD, CALLBOX_SITE_ID and an independent random DEALEROS_API_KEY (at least 32 characters) as service environment variables. Use sealed secret variables and authorized private infrastructure. Never commit .env. The service authenticates, verifies site membership and automatically renews the in-memory token. It logs only sanitized startup verification results.
 
-## Railway
-Deploy from this repository. The Dockerfile starts FastAPI on Railway's `$PORT`; `/health` is the health check.
+Endpoints: /health (process health only), /v1/connection, /v1/calls/summary?days=1&limit=100&offset=0. Both v1 endpoints require Authorization: Bearer <application key>. Summary counts one page and returns only allowlisted direction counts. Unknown vendor response formats fail explicitly. No persistent records, recordings or transcripts are stored or exposed.
 
-Set the FOCUS variables shown in `.env.example` in Railway. Do not commit credentials.
+Run one replica until a distributed rate limiter is added. The included Dockerfile runs the application on PORT (default 8080). This is an initial integration, not a full CRM or production data-governance solution. Use only within an approved vendor and organizational data-processing scope. Do not publish a public service domain without an authorized access-control plan.
 
-## Important integration note
-The endpoint paths in `.env.example` are configurable adapter paths, not a claim that Reynolds exposes those exact public routes. Set `FOCUS_BASE_URL`, login method/fields, and endpoint paths to the authorized interface actually provided by Reynolds/RCI or observed in your authorized FOCUS environment. Do not bypass authentication or security controls.
-
-## MCP endpoints
-- `GET /.well-known/mcp.json`
-- `GET /sse/`
-- `POST /call_tool/`
-- `GET /health`
+Local tests: pip install -r requirements-dev.txt; python -m pytest -q.
