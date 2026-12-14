@@ -86,3 +86,15 @@ def test_discovery_token_validation_and_scoped_execution(oauth_client):
     assert not rpc("tools/call", read, API_KEY).json()["result"].get("isError")
     assert client.get("/v1/commands", headers={"Authorization": "Bearer " + mint()}).status_code == 401
     assert client.get("/v1/commands", headers={"Authorization": "Bearer " + API_KEY}).status_code == 200
+
+
+def test_non_json_probe_requires_auth_before_transport(oauth_client):
+    client, mint, execute = oauth_client
+    headers = MCP_HEADERS | {"Content-Type": "application/octet-stream"}
+    result = client.post("/mcp", headers=headers, content=b"")
+    assert result.status_code == 401
+    assert "/.well-known/oauth-protected-resource/mcp" in result.headers["www-authenticate"]
+    # Authenticated malformed requests must still be rejected by the MCP SDK.
+    result = client.post("/mcp", headers=headers | {"Authorization": "Bearer " + mint()}, content=b"")
+    assert result.status_code == 400
+    execute.assert_not_awaited()

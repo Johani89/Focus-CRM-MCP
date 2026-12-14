@@ -141,8 +141,11 @@ async def auth_and_headers(request: Request, call_next):
                 scheme, _, token = authorization.partition(" ")
                 scopes = await oauth.authenticate(token) if scheme.lower() == "bearer" and token else None
                 request.state.dealeros_scopes = scopes
-            # OAuth clients can discover tool schemas using POST. Each call is gated in its handler.
-            if oauth is None or (scopes is None and (request.method != "POST" or authorization)):
+            # Allow unauthenticated discovery only through the standard JSON transport.
+            # Other unauthenticated requests receive the OAuth challenge before parsing.
+            content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            discovery_transport = request.method == "POST" and content_type == "application/json" and not authorization
+            if oauth is None or (scopes is None and not discovery_transport):
                 challenge = oauth.challenge if oauth else "Bearer"
                 if oauth is not None and authorization:
                     challenge += ', error="invalid_token"'
