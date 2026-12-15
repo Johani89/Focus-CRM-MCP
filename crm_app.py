@@ -1,5 +1,6 @@
 """DealerOS web application, shared commands and MCP transport."""
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 import hmac
 import logging
@@ -7,7 +8,7 @@ import os
 from typing import Any
 import asyncpg
 from fastapi import HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
@@ -16,6 +17,8 @@ from main import make_app, IntegrationError, summarize
 from mcp_oauth import METADATA_PATH, oauth_config, scope_for
 from crm import COMMANDS, SCHEMA, CommandError, startup_test, db_command, Empty, LeadList, LeadId, LeadCreate, LeadUpdate, TaskList, TaskId, TaskCreate, TaskUpdate, TaskSetStatus, AuditQuery, CallQuery
 
+from coaching import Coach, COMMANDS as COACHING_COMMANDS, SCHEMA as COACHING_SCHEMA, startup_test as coaching_startup_test, audio_type
+COMMANDS.update(COACHING_COMMANDS)
 log=logging.getLogger("dealeros")
 app=make_app()
 old_lifespan=app.router.lifespan_context
@@ -37,6 +40,10 @@ async def execute(name: str, args: dict):
     cls,write,_=COMMANDS[name]
     try: model=cls.model_validate(args)
     except ValidationError: raise CommandError("invalid_command_arguments",422) from None
+    if name in COACHING_COMMANDS:
+        coach=getattr(app.state,"coach",None)
+        if coach is None: raise CommandError("coaching_unavailable",503)
+        return await coach.execute(name,model)
     if name in ("check_callbox","call_summary"):
         cb=app.state.client
         if cb is None: raise CommandError("callbox_not_configured",503)
@@ -83,7 +90,7 @@ def register(name, model, write, description):
     metadata = {"securitySchemes": [{"type": "oauth2", "scopes": [scope]}]} if oauth else None
     mcp.add_tool(tool,name=name,description=description,meta=metadata,
         annotations=ToolAnnotations(readOnlyHint=not write,destructiveHint=False,
-            idempotentHint=not write,openWorldHint=name in ("check_callbox","call_summary")))
+            idempotentHint=not write,openWorldHint=name in ("check_callbox","call_summary","coaching_sync","coaching_audio_probe","coaching_transcribe")))
 
 for name,(model,write,description) in COMMANDS.items():
     register(name,model,write,description)
@@ -99,7 +106,11 @@ async def lifespan(host_app):
         try:
             async with pool.acquire() as conn:
                 await conn.execute(SCHEMA)
+                await conn.execute(COACHING_SCHEMA)
             await startup_test(pool)
+            await coaching_startup_test(pool)
+            log.info("Coaching schema and rollback-only startup checks passed")
+            app.state.coach=Coach(pool,app.state.client)
             log.info("DealerOS database schema and 13 rollback-only CRM command checks passed")
             listed=await mcp.list_tools()
             if {t.name for t in listed} != set(COMMANDS): raise RuntimeError("MCP tool registry mismatch")
@@ -116,7 +127,14 @@ async def lifespan(host_app):
             key=os.getenv("DEALEROS_API_KEY","")
             log.info("DealerOS application key %s","configured" if len(key)>=32 else "missing")
             async with mcp.session_manager.run():
-                yield
+                worker=asyncio.create_task(app.state.coach.run()) if app.state.client is not None else None
+                try:
+                    yield
+                finally:
+                    if worker:
+                        worker.cancel()
+                        with suppress(asyncio.CancelledError): await worker
+                    app.state.coach=None
         finally:
             await pool.close()
             pool=None
@@ -182,9 +200,16 @@ async def command_list():
 async def command(name: str,args: dict[str,Any]):
     return await execute(name,args)
 
+@app.get("/v1/coaching/audio/{call_id}")
+async def coaching_audio(call_id: str):
+    coach=getattr(app.state,"coach",None)
+    if coach is None: raise CommandError("coaching_unavailable",503)
+    raw=await coach.audio(call_id)
+    return Response(raw,media_type=audio_type(raw) or "application/octet-stream",headers={"Cache-Control":"no-store"})
+
 @app.get("/")
 async def dashboard():
     return FileResponse(Path(__file__).with_name("dashboard.html"),media_type="text/html",
-        headers={"Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"})
+        headers={"Content-Security-Policy":"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self'; media-src blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"})
 
 app.mount("/",mcp_http)
