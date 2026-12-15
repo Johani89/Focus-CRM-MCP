@@ -106,8 +106,11 @@ async def lifespan(host_app):
             log.info("DealerOS MCP registry verified: %d tools",len(listed))
             if app.state.client is not None:
                 try:
-                    rows=await app.state.client.calls(1,1)
-                    log.info("DealerOS Call Box call-log sample verified; returned %d record(s)",len(rows))
+                    rows=await app.state.client.calls(7,25)
+                    log.info("DealerOS Call Box call-log sample verified: records=%d recording_references=%d transcripts=%d attributed=%d",
+                        len(rows), sum(bool(r.get("audiofile") or r.get("audiofileembed")) for r in rows),
+                        sum(isinstance(r.get("transcription"),list) and any(isinstance(t,dict) and bool(t.get("text")) for t in r["transcription"]) for r in rows),
+                        sum(bool(r.get("phonecode_id") or r.get("phonecode_name")) for r in rows))
                 except IntegrationError as exc:
                     log.warning("DealerOS call-log sample check: %s",exc.code)
             key=os.getenv("DEALEROS_API_KEY","")

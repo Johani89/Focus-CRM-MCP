@@ -91,7 +91,7 @@ class CallBox:
             self.verified_token = ''
             return token
 
-    async def get(self, path: str, params=None):
+    async def get(self, path: str, params=None, empty_call_log=False):
         token = await self.authenticate()
         response = await self.request('GET', path, params=params, headers={'Authorization': f'Bearer {token}'})
         if response.status_code == 401:
@@ -100,6 +100,9 @@ class CallBox:
                 await self.verify()
                 token = await self.authenticate()
             response = await self.request('GET', path, params=params, headers={'Authorization': f'Bearer {token}'})
+        if empty_call_log and response.status_code == 404:
+            # Documented no-data response, only for the authorized call-log route.
+            return {"callData": []}
         return self.json(response)
 
     async def verify(self):
@@ -121,13 +124,26 @@ class CallBox:
         if self.verified_token != self.token:
             await self.verify()
         payload = await self.get(f'/call-log/siteId/{self.site_id}', {
-            'daysBack': days, 'limit': limit, 'offset': offset})
-        return extract_records(payload)
+            'daysBack': days, 'limit': limit, 'offset': offset}, empty_call_log=True)
+        rows = extract_records(payload)
+        # Fail closed if the vendor returns records belonging to a different site.
+        for row in rows:
+            try:
+                if row.get("site_id") is not None and int(row["site_id"]) != self.site_id:
+                    raise IntegrationError("unexpected_call_site", 403)
+            except (TypeError, ValueError):
+                raise IntegrationError("invalid_call_site") from None
+        return rows
 
 def extract_records(payload: Any) -> list[dict]:
     if isinstance(payload, list):
         rows = payload
     elif isinstance(payload, dict):
+        if "callData" in payload:
+            rows = payload["callData"]
+            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                raise IntegrationError("unrecognized_call_response")
+            return rows
         rows = next((payload[k] for k in ('data', 'calls', 'callLog', 'callLogs', 'call-log', 'records', 'results', 'items')
                      if isinstance(payload.get(k), list)), None)
         if rows is None and isinstance(payload.get('data'), dict):
@@ -141,7 +157,7 @@ def extract_records(payload: Any) -> list[dict]:
 def summarize(rows: list[dict]) -> dict:
     directions = Counter()
     for row in rows:
-        value = str(row.get('direction', '')).strip().lower()
+        value = str(row.get('callDirection', row.get('direction', ''))).strip().lower()
         directions[value if value in {'inbound', 'outbound', 'incoming', 'outgoing'} else 'unknown'] += 1
     return {'records_returned': len(rows), 'directions': dict(directions)}
 

@@ -22,7 +22,7 @@ def fake(site=SITE, reject_first=False, active=True, calls=None):
             if reject_first and counts['calls'] == 1:
                 return httpx.Response(401, json={'Message': 'Unauthorized'})
             assert req.url.params['daysBack'] == '1'
-            return httpx.Response(200, json={'calls': calls if calls is not None else [{'direction': 'Inbound', 'customer_number': 'PRIVATE'}, {'direction': 'Outbound', 'transcription': 'PRIVATE'}]})
+            return httpx.Response(200, json={'callData': calls if calls is not None else [{'callid':1,'site_id':SITE,'callDirection': 'Inbound', 'customer_number': 'PRIVATE'}, {'callid':2,'site_id':SITE,'callDirection': 'Outbound', 'transcription': [{'speaker':'Customer','text':'PRIVATE'}]}]})
         return httpx.Response(404)
     return CallBox('https://extclientapi.callbox.net','test','not-real',SITE,httpx.MockTransport(handle)), counts
 
@@ -94,3 +94,15 @@ def test_expired_token_renewed():
         finally:
             await cb.close()
     asyncio.run(run())
+
+
+def test_documented_call_data_envelope():
+    assert extract_records({"payload":{"siteId":SITE},"callDataRecordCount":1,"callData":[{"callid":1}]}) == [{"callid":1}]
+    assert extract_records({"callDataRecordCount":0,"callData":[]}) == []
+    with pytest.raises(IntegrationError):
+        extract_records({"callData":None,"data":[]})
+
+def test_wrong_call_site_denied():
+    cb,_ = fake(calls=[{"callid":1,"site_id":SITE+1}])
+    with TestClient(make_app(cb,KEY)) as client:
+        assert client.get("/v1/calls/summary",headers={"Authorization":"Bearer "+KEY}).status_code == 403
