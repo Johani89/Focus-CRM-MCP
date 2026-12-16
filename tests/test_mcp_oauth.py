@@ -15,8 +15,13 @@ API_KEY = "test-only-key-not-for-production-123456789"
 MCP_HEADERS = {"Accept": "application/json, text/event-stream"}
 
 
-@pytest.fixture
-def oauth_client(monkeypatch):
+@pytest.fixture(scope="module")
+def oauth_transport():
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        yield from _start_oauth_transport(monkeypatch)
+
+
+def _start_oauth_transport(monkeypatch):
     monkeypatch.setenv("AUTH0_ISSUER", ISSUER)
     monkeypatch.setenv("AUTH0_AUDIENCE", RESOURCE)
     monkeypatch.setenv("AUTH0_ALLOWED_SUBJECTS", SUBJECT)
@@ -30,9 +35,6 @@ def oauth_client(monkeypatch):
         oauth_config().jwks, "get_signing_key_from_jwt",
         lambda token: SimpleNamespace(key=private_key.public_key()),
     )
-    execute = AsyncMock(return_value={"ok": True})
-    monkeypatch.setattr(crm_app, "execute", execute)
-
     def mint(**overrides):
         claims = dict(iss=ISSUER, aud=RESOURCE, sub=SUBJECT,
                       iat=int(time()), exp=int(time()) + 60, scope="dealeros:read")
@@ -42,9 +44,21 @@ def oauth_client(monkeypatch):
         return crm_app.mcp.session_manager.run()
 
     monkeypatch.setattr(crm_app.app.router, "lifespan_context", mcp_only_lifespan)
-    with TestClient(crm_app.app) as client:
-        yield client, mint, execute
-    oauth_config.cache_clear()
+    try:
+        with TestClient(crm_app.app) as client:
+            yield client, mint
+    finally:
+        oauth_config.cache_clear()
+
+
+@pytest.fixture
+def oauth_client(oauth_transport, monkeypatch):
+    import crm_app
+
+    client, mint = oauth_transport
+    execute = AsyncMock(return_value={"ok": True})
+    monkeypatch.setattr(crm_app, "execute", execute)
+    return client, mint, execute
 
 
 def test_discovery_token_validation_and_scoped_execution(oauth_client):
