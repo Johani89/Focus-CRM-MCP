@@ -20,8 +20,14 @@ Set the FOCUS variables shown in `.env.example` in Railway. Do not commit creden
 ## Important integration note
 The endpoint paths in `.env.example` are configurable adapter paths, not a claim that Reynolds exposes those exact public routes. Set `FOCUS_BASE_URL`, login method/fields, and endpoint paths to the authorized interface actually provided by Reynolds/RCI or observed in your authorized FOCUS environment. Do not bypass authentication or security controls.
 
-## MCP endpoints
-- `GET /.well-known/mcp.json`
-- `GET /sse/`
-- `POST /call_tool/`
-- `GET /health`
+## Access
+Set `FOCUS_MCP_TOKEN` to 32 or more random characters. Every route except `/health` requires `Authorization: Bearer <token>`; without the variable the connector answers 503 and performs nothing.
+
+## Endpoints
+- `POST /mcp` (MCP streamable HTTP, tool names such as `focus_sms_send`)
+- `POST /call_tool/` (plain JSON, tool names such as `focus.sms.send`)
+- `GET /health` (public)
+
+A write that FOCUS answers with a web page instead of data is returned with `confirmed: false`: check FOCUS before relying on it.
+
+Tests: `python -m pytest -q`

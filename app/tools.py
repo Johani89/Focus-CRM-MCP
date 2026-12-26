@@ -3,10 +3,17 @@ from .config import get_settings
 
 _client = None
 
+class UnknownTool(Exception): pass
+
 def client():
     global _client
     if _client is None: _client = FocusClient(get_settings())
     return _client
+
+async def close():
+    global _client
+    if _client is not None: await _client.close()
+    _client = None
 
 def need(args, name):
     if name not in args or args[name] in (None, ''): raise ValueError(f'Missing required argument: {name}')
@@ -25,7 +32,7 @@ async def dispatch(name, args):
     if name == 'focus.followup.set': return await c.set_followup(need(args,'customer_id'), args.get('days',1), **{k:v for k,v in args.items() if k not in ('customer_id','days')})
     if name == 'focus.appointment.create': return await c.create_appointment(need(args,'customer_id'), **{k:v for k,v in args.items() if k != 'customer_id'})
     if name == 'focus.call.log': return await c.log_call(need(args,'customer_id'), need(args,'outcome'), args.get('note',''), **{k:v for k,v in args.items() if k not in ('customer_id','outcome','note')})
-    raise KeyError(name)
+    raise UnknownTool(name)
 
 TOOLS = [
  {'name':'focus.health','description':'Check FOCUS connector configuration.'},

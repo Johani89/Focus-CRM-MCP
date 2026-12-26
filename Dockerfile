@@ -3,4 +3,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY app ./app
+COPY tests ./tests
+COPY pytest.ini ./
+RUN python -m pytest -q
 CMD ["sh","-c","uvicorn app.server:app --host 0.0.0.0 --port ${PORT:-8080}"]
