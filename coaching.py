@@ -155,12 +155,13 @@ def public_row(row):
     return d
 def today():
     return datetime.now(ZoneInfo("America/New_York")).date()
+def host_approved(host):
+    allowed={h.strip().lower() for h in os.getenv("COACHING_AUDIO_HOSTS","").split(",") if h.strip()}
+    return any(host==d or host.endswith("."+d) for d in ("callbox.net","callbox.com","carwars.com")) or host in allowed
 def validate_audio_url(url):
     try:
         u=urlsplit(url); host=u.hostname or ""
-        allowed={h.strip().lower() for h in os.getenv("COACHING_AUDIO_HOSTS","").split(",") if h.strip()}
-        vendor=any(host==d or host.endswith("."+d) for d in ("callbox.net","callbox.com","carwars.com"))
-        if u.scheme!="https" or not host or u.username or u.password or u.port not in (None,443) or not (vendor or host in allowed):
+        if u.scheme!="https" or not host or u.username or u.password or u.port not in (None,443) or not host_approved(host):
             raise ValueError()
         return host
     except ValueError:
@@ -249,6 +250,7 @@ async def upsert(conn,site,r):
 class Coach:
     def __init__(self,pool,cb):
         self.pool=pool; self.cb=cb; self.site=cb.site_id if cb is not None else 0
+        self.blocked_hosts=[]
         self.refs={}; self.sync_lock=asyncio.Lock(); self.audio_lock=asyncio.Lock()
     async def sync(self,m):
         if not self.cb: raise CommandError("callbox_not_configured",503)
@@ -297,7 +299,13 @@ class Coach:
         async with self.audio_lock:
             row=await self.get(cid)
             if row["transcript"]: return {"status":"already_available","segments":len(row["transcript"])}
-            await self.pool.execute("UPDATE coaching_calls SET attempts=attempts+1,retry_after=now()+interval '6 hours' WHERE site_id=$1 AND call_id=$2",self.site,cid)
+            url=self.refs.get(cid)
+            if not url: raise CommandError("recording_reference_not_cached_sync_call_page",409)
+            # A missing setting is not a failed attempt: check the host before spending one.
+            validate_audio_url(url)
+            await self.pool.execute("""UPDATE coaching_calls SET retry_after=now()+interval '6 hours',
+                attempts=CASE WHEN audio_status='audio_host_not_approved' THEN 1 ELSE attempts+1 END
+                WHERE site_id=$1 AND call_id=$2""",self.site,cid)
             try:
                 raw=await self.audio(cid)
                 segments=await asyncio.to_thread(local_transcribe,raw)
@@ -341,6 +349,20 @@ class Coach:
             await self.pool.execute("""INSERT INTO coaching_reports(site_id,period,as_of,body) VALUES($1,$2,$3,$4::jsonb)
              ON CONFLICT(site_id,period,as_of) DO UPDATE SET body=EXCLUDED.body,updated_at=now()""",self.site,period,today(),json.dumps(body))
         log.info("Coaching daily and weekly report snapshots saved")
+    async def next_recording(self):
+        """Best call to transcribe among recordings on approved hosts."""
+        usable=[cid for cid,url in self.refs.items() if host_approved(audio_host(url))]
+        blocked=sorted({audio_host(url) or "invalid" for cid,url in self.refs.items() if cid not in set(usable)})
+        if blocked!=self.blocked_hosts:
+            self.blocked_hosts=blocked
+            if blocked: log.warning("Recordings waiting for approval of audio host(s): %s. Set COACHING_AUDIO_HOSTS to enable transcription.",",".join(blocked)[:300])
+        if not usable: return None
+        # Calls refused earlier only because the host was not approved stay eligible.
+        return await self.pool.fetchval("""SELECT call_id FROM coaching_calls WHERE site_id=$1 AND call_id=ANY($2::text[])
+           AND transcript_source='none' AND recording AND (audio_status='audio_host_not_approved'
+             OR ((retry_after IS NULL OR retry_after<=now()) AND attempts<3))
+           ORDER BY CASE WHEN lower(disposition)='answered' THEN 0 ELSE 1 END,
+           CASE WHEN attribution!='unassigned' THEN 0 ELSE 1 END,call_date DESC NULLS LAST,call_time DESC LIMIT 1""",self.site,usable)
     async def run(self):
         await asyncio.sleep(3)
         while True:
@@ -351,10 +373,7 @@ class Coach:
                     if not counts["page_full"]: break
                 await self.snapshot()
                 if os.getenv("COACHING_LOCAL_TRANSCRIPTION","true").lower()=="true" and self.refs:
-                    cid=await self.pool.fetchval("""SELECT call_id FROM coaching_calls WHERE site_id=$1 AND call_id=ANY($2::text[])
-                       AND transcript_source='none' AND recording AND (retry_after IS NULL OR retry_after<=now()) AND attempts<3
-                       ORDER BY CASE WHEN lower(disposition)='answered' THEN 0 ELSE 1 END,
-                       CASE WHEN attribution!='unassigned' THEN 0 ELSE 1 END,call_date DESC NULLS LAST,call_time DESC LIMIT 1""",self.site,list(self.refs))
+                    cid=await self.next_recording()
                     if cid:
                         try:
                             await self.transcribe(cid)
@@ -424,6 +443,7 @@ class Coach:
             snaps=await self.pool.fetch("SELECT period,max(updated_at) AS updated_at FROM coaching_reports WHERE site_id=$1 GROUP BY period",self.site)
             return {"runs":[public_row(r) for r in runs],"audio_status":[public_row(r) for r in status],
                     "report_snapshots":[public_row(r) for r in snaps],"worker_interval_minutes":INTERVAL//60,
+                    "audio_hosts_waiting_for_approval":self.blocked_hosts,
                     "local_transcription_enabled":os.getenv("COACHING_LOCAL_TRANSCRIPTION","true").lower()=="true"}
         raise CommandError("unknown_coaching_command",404)
 
